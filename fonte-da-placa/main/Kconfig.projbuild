@@ -1,0 +1,9 @@
+menu "R36S"
+    config R36S_EMULADOR
+        bool "Usar a rede do emulador QEMU no lugar do Wi-Fi (so para testes)"
+        default n
+        select ETH_USE_OPENETH
+    config R36S_ENDERECO
+        string "De onde a placa baixa o programa novo"
+        default "https://raw.githubusercontent.com/Neto-User/r36-s/main/placa/placa.bin"
+endmenu

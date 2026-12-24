@@ -1,0 +1,6 @@
+wifi.txt
+calibracao.json
+__pycache__/
+*.novo
+build/
+sdkconfig

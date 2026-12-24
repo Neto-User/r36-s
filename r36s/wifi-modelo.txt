@@ -1,0 +1,2 @@
+nome=NOME_DO_WIFI
+senha=SENHA_DO_WIFI
