@@ -364,8 +364,8 @@ def roda_rede(ponte):
             else:
                 nova = None
         # O aviso pode se perder no ar: repete por 3 segundos, ate a placa dizer que comecou
-        if ligado and nova and not rede.atualizando and rede.versao < nova and agora - pediu < 3 \
-                and agora - repetiu > 0.5:
+        if ligado and nova and pediu is not None and agora - pediu < 3 and rede.versao < nova \
+                and not rede.atualizando and agora - repetiu > 0.5:
             repetiu = agora
             rede.atualiza_placa(nova)
         if nova and pediu is not None and (rede.versao >= nova or rede.atualizando == 2):
