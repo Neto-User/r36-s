@@ -4,3 +4,4 @@ __pycache__/
 *.novo
 build/
 sdkconfig
+placa.bt

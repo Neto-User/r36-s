@@ -13,6 +13,7 @@ import queue
 import socket
 import struct
 import sys
+import threading
 import time
 import wave
 
@@ -200,7 +201,7 @@ class Rede:
     """
 
     PORTA = 36036
-    OI, ESTADO, PC, NOVO = b"R36SO", b"R36SE", b"R36SP", b"R36SU"
+    OI, ESTADO, PC, NOVO, POR_BT = b"R36SO", b"R36SE", b"R36SP", b"R36SU", b"R36SB"
 
     def __init__(self, porta=PORTA):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -213,6 +214,8 @@ class Rede:
         self.placa = None  # informacoes que o ESP32 manda junto
         self.versao = None  # do programa da placa; None se ela ainda nao atualiza pela rede
         self.atualizando = 0  # 0 nada, 1 baixando, 2 falhou
+        self.endereco_bt = None
+        self.pausa = 0.0  # maior tempo sem receber nada, enquanto ligado
 
     def recebe(self, agora):
         """Espera um pouco por pacotes. Devolve a lista de estados novos."""
@@ -235,7 +238,7 @@ class Rede:
         if dados == self.OI:
             self._responde(origem)
             return []
-        if len(dados) not in (21, 29, 32) or dados[:5] != self.ESTADO:
+        if len(dados) not in (21, 29, 32, 38) or dados[:5] != self.ESTADO:
             return []
         sessao = dados[5:9]
         seq, ping = struct.unpack(">IH", dados[9:15])
@@ -246,6 +249,8 @@ class Rede:
             self.sessao, self.dono, self.seq, self.pings = sessao, origem[0], 0, []
         if seq <= self.seq:
             return []  # atrasado ou repetido
+        if agora - self.visto < 1:
+            self.pausa = max(self.pausa, agora - self.visto)
         self.seq, self.visto, self.origem = seq, agora, origem
         if ping:
             self.pings = self.pings[-199:] + [ping / 10]
@@ -254,8 +259,10 @@ class Rede:
             self._responde(origem, dados[9:13])
         if len(dados) >= 29:
             self.placa = struct.unpack(">BBBBbH", dados[21:28])
-        if len(dados) == 32:
+        if len(dados) >= 32:
             self.versao, self.atualizando = struct.unpack(">HB", dados[29:32])
+        if len(dados) == 38:
+            self.endereco_bt = ":".join("%02X" % b for b in dados[32:38])
         return [int.from_bytes(dados[15:21], "big")]
 
     def atualiza_placa(self, versao):
@@ -265,11 +272,148 @@ class Rede:
         except OSError:
             pass
 
+    def passa_para_bluetooth(self):
+        """Pede a placa que reinicie falando por Bluetooth."""
+        try:
+            self.sock.sendto(self.POR_BT, self.origem)
+        except OSError:
+            pass
+
     def _responde(self, origem, seq=b""):
         try:
             self.sock.sendto(self.PC + seq, origem)
         except OSError:
             pass
+
+
+def quadro(tipo, dados):
+    corpo = tipo + bytes([len(dados)]) + dados
+    return b"\xa5\x5a" + corpo + binascii.crc_hqx(corpo, 0xFFFF).to_bytes(2, "big")
+
+
+def separa_quadros(sobra):
+    """Tira de um monte de bytes os quadros inteiros. Devolve (quadros, o que sobrou)."""
+    quadros = []
+    while True:
+        i = sobra.find(b"\xa5\x5a")
+        if i < 0:
+            return quadros, sobra[-1:]
+        sobra = sobra[i:]
+        if len(sobra) < 4 or len(sobra) < sobra[3] + 6:
+            return quadros, sobra
+        n = sobra[3]
+        if binascii.crc_hqx(sobra[2:4 + n], 0xFFFF) == int.from_bytes(sobra[4 + n:6 + n], "big"):
+            quadros.append((sobra[2:3], sobra[4:4 + n]))
+            sobra = sobra[6 + n:]
+        else:
+            sobra = sobra[2:]
+
+
+def abre_bluetooth(endereco):
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+    try:
+        s.connect((endereco, 1))  # sem prazo: o Windows pode estar esperando o emparelhamento
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+class Bluetooth(threading.Thread):
+    """Liga direto na placa, sem roteador, e entrega tudo a classe Rede como se fosse UDP.
+
+    Assim o resto do programa e um so para os dois caminhos.
+    """
+
+    ARQUIVO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "placa.bt")
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.aberto = False
+        self.erro = None  # texto para mostrar uma vez
+        self.parado = False
+        self.tem = hasattr(socket, "AF_BLUETOOTH")
+        if self.tem:
+            try:  # sem radio Bluetooth ligado, o Windows recusa ja aqui
+                socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM).close()
+            except OSError:
+                self.tem = False
+        try:
+            with open(self.ARQUIVO) as a:
+                self.endereco = a.read().strip() or None
+        except OSError:
+            self.endereco = None
+
+    def aprende(self, endereco):
+        """Guarda o endereco da placa, que ela conta quando conecta."""
+        if endereco == self.endereco:
+            return
+        self.endereco = endereco
+        try:
+            with open(self.ARQUIVO, "w") as a:
+                a.write(endereco)
+        except OSError:
+            pass  # vale so desta vez
+
+    def run(self):
+        while self.tem and not self.parado:
+            if not self.endereco:
+                time.sleep(0.2)
+                continue
+            try:
+                radio = abre_bluetooth(self.endereco)
+            except OSError as erro:
+                self.erro = str(erro)
+                if getattr(erro, "winerror", None) in (10047, 10050):
+                    self.tem = False  # o radio Bluetooth do computador esta desligado
+                time.sleep(1)
+                continue
+            self.erro, self.aberto = None, True
+            try:
+                self._liga(radio)
+            except OSError:
+                pass
+            self.aberto = False
+            radio.close()
+
+    def _liga(self, radio):
+        ponta = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ponta.connect(("127.0.0.1", Rede.PORTA))
+        volta = threading.Thread(target=self._volta, args=(ponta, radio), daemon=True)
+        volta.start()
+        sobra = b""
+        try:
+            while not self.parado:
+                lido = radio.recv(1024)
+                if not lido:
+                    return
+                quadros, sobra = separa_quadros(sobra + lido)
+                for tipo, dados in quadros:
+                    if tipo == b"E":
+                        try:
+                            ponta.send(Rede.ESTADO + dados)
+                        except OSError:
+                            pass  # o Windows repete aqui um aviso de envio anterior
+        finally:
+            self.aberto = False
+            volta.join(1)
+            ponta.close()
+
+    def _volta(self, ponta, radio):
+        """Respostas do programa para a placa."""
+        ponta.settimeout(0.2)
+        while self.aberto:
+            try:
+                dados = ponta.recv(64)
+            except OSError:
+                time.sleep(0.001)
+                continue
+            tipo = {Rede.PC: b"P", Rede.NOVO: b"U"}.get(dados[:5])
+            if tipo and len(dados) > 5:
+                try:
+                    radio.sendall(quadro(tipo, dados[5:]))
+                except OSError:
+                    return
 
 
 def meus_ips():
@@ -288,7 +432,7 @@ def meus_ips():
     return [ip for i, ip in enumerate(ips) if ip not in ips[:i] and not ip.startswith("127.")]
 
 
-def motivo_da_queda(antes, depois):
+def motivo_da_queda(antes, depois, por_bt=False):
     """Compara o que o ESP32 contou antes e depois de sumir."""
     if not antes or not depois:
         return None
@@ -302,6 +446,8 @@ def motivo_da_queda(antes, depois):
         return "a placa perdeu o Wi-Fi (codigo %d)" % depois[1]
     if depois[3] != antes[3]:
         return "o R36S parou de mandar os botoes por um instante"
+    if por_bt:
+        return "o Bluetooth perdeu o sinal. Chegue mais perto do notebook"
     return "a rede travou entre a placa, o roteador e este computador"
 
 
@@ -335,26 +481,51 @@ def ajusta_windows():
 def roda_rede(ponte):
     ajusta_windows()
     rede = Rede()
+    bt = Bluetooth()
+    bt.start()
+    if not bt.tem:
+        print("Bluetooth desligado ou ausente neste computador: vou usar so o Wi-Fi.")
+    elif bt.endereco:
+        print("Tentando primeiro o Bluetooth, direto na placa (%s)." % bt.endereco)
+        print("Se o Windows pedir para emparelhar com 'Controle R36S', aceite.")
     print("Esperando o R36S pela rede. IP deste computador:", " ou ".join(meus_ips()) or "sem rede")
     print("Ao conectar, gire os dois analogicos ate o fim, em circulo, por 3 segundos.")
     print("Se o Windows perguntar do firewall, permita. Ctrl+C para sair.")
-    conectado, mostrou, antes = False, 0.0, None
+    conectado, mostrou, antes, inicio = False, 0.0, None, time.monotonic()
     nova, pediu, repetiu = versao_nova(), None, 0.0
+    de_proposito = False  # a placa sumiu porque este programa pediu
+    trocou, avisou_bt, travou, passou = False, False, 0.0, time.monotonic()
     while True:
         estados = rede.recebe(time.monotonic())
         agora = time.monotonic()
+        travou, passou = max(travou, agora - passou), agora
         ponte.recebe(estados, agora)
         ligado = ponte.quando is not None and agora - ponte.quando < 1
         if ligado != conectado:
             conectado = ligado
             hora = time.strftime("%H:%M:%S")
             if ligado:
-                motivo = motivo_da_queda(antes, rede.placa)
-                print("\n%s R36S conectado." % hora + (" Motivo da queda: %s." % motivo if motivo else ""),
+                motivo = None if de_proposito else motivo_da_queda(antes, rede.placa, bt.aberto)
+                de_proposito = False
+                rede.pausa, travou, rede.pings, mostrou = 0.0, 0.0, [], agora
+                print("\n%s R36S conectado por %s." % (hora, "BLUETOOTH, direto" if bt.aberto else "Wi-Fi")
+                      + (" Motivo da queda: %s." % motivo if motivo else ""),
                       flush=True)
             else:
-                antes = rede.placa
+                antes, inicio = rede.placa, agora
                 print("\n%s R36S sumiu. Esperando ele voltar..." % hora, flush=True)
+        if bt.erro and bt.endereco and not ligado and not avisou_bt and agora - inicio > 20:
+            avisou_bt = True
+            print("\nO Bluetooth ainda nao ligou (%s).\nNo Windows, abra Configuracoes, Bluetooth e "
+                  "dispositivos, Adicionar dispositivo, e escolha 'Controle R36S'." % bt.erro, flush=True)
+        if ligado and rede.endereco_bt:
+            bt.aprende(rede.endereco_bt)
+        # Se veio pelo Wi-Fi e ha Bluetooth, troca de caminho uma vez, logo ao conectar
+        if ligado and rede.endereco_bt and bt.tem and not bt.aberto and not trocou \
+                and (not nova or rede.versao >= nova):
+            trocou = de_proposito = True
+            print("Passando para o Bluetooth, direto na placa. Espere uns 10 segundos...", flush=True)
+            rede.passa_para_bluetooth()
         # So na primeira conexao depois de abrir: nunca reinicia a placa no meio do jogo
         if ligado and nova and pediu is None and rede.versao is not None:
             pediu = agora
@@ -366,7 +537,7 @@ def roda_rede(ponte):
         # O aviso pode se perder no ar: repete por 3 segundos, ate a placa dizer que comecou
         if ligado and nova and pediu is not None and agora - pediu < 3 and rede.versao < nova \
                 and not rede.atualizando and agora - repetiu > 0.5:
-            repetiu = agora
+            repetiu, de_proposito = agora, True
             rede.atualiza_placa(nova)
         if nova and pediu is not None and (rede.versao >= nova or rede.atualizando == 2):
             print("\nPlaca atualizada para a versao %d." % rede.versao if rede.versao >= nova else
@@ -376,10 +547,14 @@ def roda_rede(ponte):
             mostrou = agora
             p = sorted(rede.pings)
             sinal = rede.placa[4] if rede.placa else 0
-            print("\nPing do R36S (ida e volta): normal %.1f ms, pior %.1f ms" % (p[len(p) // 2], p[-1])
+            print("\nPing do R36S (ida e volta) por %s: normal %.1f ms, pior %.1f ms" % (
+                "Bluetooth" if bt.aberto else "Wi-Fi", p[len(p) // 2], p[-1])
+                  + ", maior pausa %.0f ms" % (1000 * rede.pausa)
+                  + (", ESTE COMPUTADOR travou %.0f ms" % (1000 * travou) if travou > 0.08 else "")
                   + (", sinal da placa %d dBm (%s)" % (sinal, "bom" if sinal >= -65 else
                                                        "medio" if sinal >= -75 else "FRACO")
                      if sinal else ""), flush=True)
+            rede.pausa = travou = 0.0
             if ponte.calibracao:
                 print(ponte.calibracao.texto(), flush=True)
 

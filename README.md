@@ -1,7 +1,7 @@
 # R36S como controle sem fio de PC
 
-O R36S (ArkOS) manda os botões para um ESP32 na porta OTG. O ESP32 envia tudo pelo Wi-Fi,
-e o notebook com Windows cria um controle de Xbox 360 virtual para os jogos.
+O R36S (ArkOS) manda os botões para um ESP32 na porta OTG. O ESP32 envia tudo por Bluetooth,
+direto ao notebook, ou pelo Wi-Fi quando não há Bluetooth, e o notebook com Windows cria um controle de Xbox 360 virtual para os jogos.
 
 - `r36s/`: programas do cartão do R36S. Copie `wifi-modelo.txt` como `wifi.txt` e preencha só no cartão.
 - `pc/`: programas do notebook. `1-instalar.bat` uma vez, depois `esp32 - jogar.bat`.

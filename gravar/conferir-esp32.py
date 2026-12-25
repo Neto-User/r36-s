@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Confere, no computador, se o ESP32 gravado esta falando pela serial."""
 import binascii
+import os
 import sys
 import time
 
@@ -18,6 +19,17 @@ def acha_quadro(dados):
     return False
 
 
+def guarda_bluetooth(dados):
+    """A placa conta o endereco Bluetooth dela; o receptor.py liga direto nele."""
+    i = dados.find(b"\xa5\x5aD\x0a")
+    q = dados[i:i + 16]
+    if i < 0 or len(q) < 16 or binascii.crc_hqx(q[2:14], 0xFFFF) != int.from_bytes(q[14:], "big"):
+        return
+    pasta = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(pasta, "placa.bt"), "w") as a:
+        a.write(":".join("%02X" % b for b in q[8:14]))
+
+
 def main():
     portas = sys.argv[1:] or [p.device for p in list_ports.comports()
                               if p.vid in (0x10C4, 0x1A86, 0x0403, 0x303A)]
@@ -31,8 +43,10 @@ def main():
         dados, fim = b"", time.monotonic() + 6
         while time.monotonic() < fim and not acha_quadro(dados):
             dados += s.read(256)
+        dados += s.read(256)
         s.close()
         if acha_quadro(dados):
+            guarda_bluetooth(dados)
             print("\n   TUDO CERTO: a placa esta falando (%s). Pode ligar no R36S.\n" % porta)
             return
         print("\n   A placa em %s NAO respondeu. Bytes recebidos: %d" % (porta, len(dados)))
