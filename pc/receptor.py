@@ -326,9 +326,13 @@ class Bluetooth(threading.Thread):
     """
 
     ARQUIVO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "placa.bt")
+    # No Bluetooth a placa so pode falar logo depois de ouvir o computador, e parado ele
+    # so chama a cada 25 ms. Um byte vazio neste ritmo da a vez a placa muito antes.
+    RITMO = 0.003
 
     def __init__(self):
         super().__init__(daemon=True)
+        self.envio = threading.Lock()
         self.aberto = False
         self.erro = None  # texto para mostrar uma vez
         self.parado = False
@@ -381,6 +385,7 @@ class Bluetooth(threading.Thread):
         ponta.connect(("127.0.0.1", Rede.PORTA))
         volta = threading.Thread(target=self._volta, args=(ponta, radio), daemon=True)
         volta.start()
+        threading.Thread(target=self._chama, args=(radio,), daemon=True).start()
         sobra = b""
         try:
             while not self.parado:
@@ -399,6 +404,16 @@ class Bluetooth(threading.Thread):
             volta.join(1)
             ponta.close()
 
+    def _chama(self, radio):
+        """Da a vez a placa o tempo todo. Ela ignora o byte zero entre os quadros."""
+        while self.aberto:
+            try:
+                with self.envio:
+                    radio.sendall(b"\0")
+            except OSError:
+                return
+            time.sleep(self.RITMO)
+
     def _volta(self, ponta, radio):
         """Respostas do programa para a placa."""
         ponta.settimeout(0.2)
@@ -411,7 +426,8 @@ class Bluetooth(threading.Thread):
             tipo = {Rede.PC: b"P", Rede.NOVO: b"U"}.get(dados[:5])
             if tipo and len(dados) > 5:
                 try:
-                    radio.sendall(quadro(tipo, dados[5:]))
+                    with self.envio:
+                        radio.sendall(quadro(tipo, dados[5:]))
                 except OSError:
                     return
 
@@ -463,11 +479,15 @@ def ajusta_windows():
     k.SetPriorityClass(k.GetCurrentProcess(), 0x80)  # HIGH_PRIORITY_CLASS
     # O Windows economiza energia nos programas que ficam atras do jogo; aqui nao pode
     try:
-        semfreio = (wintypes.DWORD * 3)(1, 1, 0)  # versao, controla a velocidade, sem economia
         k.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-        k.SetProcessInformation(k.GetCurrentProcess(), 4, ctypes.byref(semfreio), 12)
+        for quais in (5, 1):  # velocidade e relogio fino; o Windows 10 so conhece a velocidade
+            semfreio = (wintypes.DWORD * 3)(1, quais, 0)  # versao, o que controla, sem economia
+            if k.SetProcessInformation(k.GetCurrentProcess(), 4, ctypes.byref(semfreio), 12):
+                break
     except AttributeError:
         pass  # Windows antigo nao tem essa economia
+    # Pausas de 3 ms precisam do relogio fino; o normal do Windows anda de 15 em 15 ms
+    ctypes.windll.winmm.timeBeginPeriod(1)
     # Sem isto, um clique dentro da janela preta congela o programa
     k.GetStdHandle.restype = wintypes.HANDLE
     k.GetStdHandle.argtypes = [wintypes.DWORD]
